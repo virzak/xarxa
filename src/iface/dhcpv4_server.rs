@@ -68,11 +68,20 @@ pub struct DhcpServerConfig {
     pub dns_servers: Vec<Ipv4Addr, DHCP_MAX_DNS_SERVER_COUNT>,
     /// Extra options added to every OFFER and ACK.
     pub outgoing_options: &'static [DhcpOption<'static>],
+    /// Whether this is the only DHCP server on the network, like dnsmasq's
+    /// `--dhcp-authoritative`. A client rebooting with a lease the server has
+    /// no record of (INIT-REBOOT, after the server restarted, say) then gets an
+    /// answer instead of silence: an ACK if its address is free in the pool,
+    /// a NAK otherwise. A non-authoritative server stays silent, as RFC 2131
+    /// §4.3.2 asks so that servers sharing a network can coexist; the client
+    /// keeps retrying and may give up its address. Default `false`.
+    pub authoritative: bool,
 }
 
 impl DhcpServerConfig {
     /// A configuration leasing addresses from `pool_start` to `pool_end`
-    /// (inclusive) for one hour, with no gateway and no DNS servers.
+    /// (inclusive) for one hour, with no gateway and no DNS servers, not
+    /// authoritative.
     pub fn new(pool_start: Ipv4Addr, pool_end: Ipv4Addr) -> Self {
         Self {
             pool_start,
@@ -81,6 +90,7 @@ impl DhcpServerConfig {
             gateway: None,
             dns_servers: Vec::new(),
             outgoing_options: &[],
+            authoritative: false,
         }
     }
 }
@@ -577,15 +587,18 @@ impl Server {
                 Some(i) if self.leases[i].address == addr && self.available_for(addr, id, now) => Answer::Ack,
                 Some(_) => Answer::Nak("requested address does not match the lease"),
                 // RFC 2131 §4.3.2: a server with no record of an INIT-REBOOT
-                // client must stay silent, another server may know it.
-                None if init_reboot => Answer::Silent,
+                // client must stay silent, another server may know it. An
+                // authoritative server knows there is none, and answers below.
+                None if init_reboot && !self.config.authoritative => Answer::Silent,
                 // No record but the address is free and ours to give: this is
                 // how leases survive a server reboot.
                 None if self.in_pool(addr) && self.available_for(addr, id, now) => Answer::Ack,
                 // The chosen server must answer one way or the other.
                 None if selecting => Answer::Nak("requested address is not available"),
-                // A renewal of an address outside the pool is not ours to judge.
-                None if !self.in_pool(addr) => Answer::Silent,
+                // A renewal of an address outside the pool is not ours to judge,
+                // unless no other server could have given it.
+                None if !self.in_pool(addr) && !self.config.authoritative => Answer::Silent,
+                None if !self.in_pool(addr) => Answer::Nak("requested address is not from this server"),
                 None => Answer::Nak("requested address is in use"),
             }
         };
@@ -1411,6 +1424,46 @@ mod test {
             5,
         );
         assert_eq!(tx.borrow().len(), before);
+    }
+
+    #[test]
+    fn test_init_reboot_authoritative() {
+        let (mut stack, rx, tx) = test_stack();
+        let mut config = test_config();
+        config.authoritative = true;
+        stack.iface(IFACE).set_dhcpv4_server(Some(config)).unwrap();
+
+        // INIT-REBOOT from a client we have no record of, for a free address in
+        // the pool (as after the server restarted): ACK.
+        send(
+            &mut stack,
+            &rx,
+            Msg::new(DhcpMessageType::Request, CLIENT_HW).requested_ip(POOL_START),
+            1,
+        );
+        let mut sent = last_sent(&tx);
+        assert_eq!(message_type(&mut sent), DhcpMessageType::Ack);
+
+        // Another unknown client for that address, now taken: NAK.
+        send(
+            &mut stack,
+            &rx,
+            Msg::new(DhcpMessageType::Request, CLIENT2_HW).requested_ip(POOL_START),
+            2,
+        );
+        let mut sent = last_sent(&tx);
+        assert_eq!(message_type(&mut sent), DhcpMessageType::Nak);
+
+        // An unknown client for an address on this network but outside the
+        // pool: NAK, since no other server could have given it.
+        send(
+            &mut stack,
+            &rx,
+            Msg::new(DhcpMessageType::Request, CLIENT2_HW).requested_ip(Ipv4Addr::new(192, 168, 1, 200)),
+            3,
+        );
+        let mut sent = last_sent(&tx);
+        assert_eq!(message_type(&mut sent), DhcpMessageType::Nak);
     }
 
     #[test]
